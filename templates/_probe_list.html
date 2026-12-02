@@ -1,0 +1,140 @@
+{# 探测后申请面板片段：整页渲染时被 index.html include；
+   JS 调用 /probe/* 的 JSON 接口后用返回的 html 就地替换 #probe-list。 #}
+{% if probes %}
+  {% for p in probes %}
+  <div class="probe-session" data-id="{{ p.id }}">
+    <div class="probe-head">
+      <span class="mono probe-id">{{ p.id }}</span>
+      <span class="pill {{ p.state }}">{{ p.state_text }}</span>
+      <span class="note">终端 <b>{{ p.client }}</b> · 第 {{ p.seq }} 轮 · 创建于 {{ p.created_text }}</span>
+    </div>
+
+    {% if p.state == 'probing' and p.current_ip_text %}
+    <div class="probe-target">
+      <span class="probe-target-label">网页自动选出的待测地址（按当前账册：池内、避开退池区间 / 租约邀约 / 预留）</span>
+      <span class="mono probe-ip">{{ p.current_ip_text }}</span>
+      <span class="note">探测只是模拟链路探测，<b>等待回报期间不占租约</b>：其他终端仍可申请别的地址，网管也可预留该地址或登记退池区间。</span>
+    </div>
+    <form class="probe-form probe-report-form" method="post" action="{{ url_for('probe_report') }}">
+      <input type="hidden" name="id" value="{{ p.id }}">
+      <input type="hidden" name="token" value="{{ p.current_token }}">
+      <div class="probe-actions">
+        <button type="submit" name="result" value="idle" class="good">模拟回报：空闲</button>
+        <button type="submit" name="result" value="occupied" class="danger">模拟回报：占用</button>
+        <button type="submit" name="result" value="timeout" class="ghost">模拟回报：超时</button>
+      </div>
+    </form>
+    <div class="probe-row">
+      <form class="probe-form" method="post" action="{{ url_for('probe_end') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <button type="submit" class="ghost">结束申请</button>
+      </form>
+      {% if p.history %}
+      <form class="probe-form probe-replay-form" method="post" action="{{ url_for('probe_report') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <input type="hidden" name="token" value="{{ p.history[-1].token }}">
+        <input type="hidden" name="result" value="{{ p.history[-1].result }}">
+        <button type="submit" class="ghost" title="重放上一轮回报的旧 token，服务端应判为迟到/重复并忽略">
+          重放上一回报（{{ p.history[-1].ip_text }}·{{ p.history[-1].result_text }}，应被忽略）
+        </button>
+      </form>
+      {% endif %}
+    </div>
+
+    {% elif p.state == 'offered' %}
+    <div class="probe-target probe-target-ok">
+      <span class="probe-target-label">空闲回报已按当时状态复核通过，邀约地址</span>
+      <span class="mono probe-ip">{{ p.offer_ip_text }}</span>
+      <span class="pill {{ p.offer_status }}">
+        {% if p.offer_status == 'active' %}租约已确认生效
+        {% elif p.offer_status == 'expired' %}邀约已过期（可重新发起探测申请）
+        {% else %}邀约等待确认（租约表中可见，占位时长 min(租期, 300) 秒）{% endif %}
+      </span>
+    </div>
+    {% if p.offer_status == 'offered' %}
+    <div class="probe-row">
+      <form method="post" action="{{ url_for('device_confirm') }}">
+        <input type="hidden" name="client" value="{{ p.client }}">
+        <input type="hidden" name="ip" value="{{ p.offer_ip_text }}">
+        <button type="submit" class="good">确认邀约（转有效租约）</button>
+      </form>
+      <form class="probe-form" method="post" action="{{ url_for('probe_report') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <input type="hidden" name="token" value="{{ p.history[-1].token if p.history else '' }}">
+        <input type="hidden" name="result" value="idle">
+        <button type="submit" class="ghost" title="同一轮空闲回报再发一次：token 已随发邀约失效，必须幂等忽略">
+          重复发送该空闲回报（不得多发邀约）
+        </button>
+      </form>
+      <form class="probe-form" method="post" action="{{ url_for('probe_end') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <button type="submit" class="ghost">结束申请</button>
+      </form>
+    </div>
+    {% else %}
+    <div class="probe-row">
+      <form class="probe-form" method="post" action="{{ url_for('probe_end') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <button type="submit" class="ghost">关闭 / 结束申请</button>
+      </form>
+    </div>
+    {% endif %}
+
+    {% elif p.state == 'failed' %}
+    <div class="flash warn" style="margin:6px 0">{{ p.reason }}</div>
+    <div class="probe-row">
+      <form class="probe-form" method="post" action="{{ url_for('probe_end') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <button type="submit" class="ghost">关闭该申请</button>
+      </form>
+      {% if p.history %}
+      <form class="probe-form" method="post" action="{{ url_for('probe_report') }}">
+        <input type="hidden" name="id" value="{{ p.id }}">
+        <input type="hidden" name="token" value="{{ p.history[-1].token }}">
+        <input type="hidden" name="result" value="{{ p.history[-1].result }}">
+        <button type="submit" class="ghost">再发一次最后回报（终态后应被忽略）</button>
+      </form>
+      {% endif %}
+    </div>
+
+    {% elif p.state == 'ended' %}
+    <p class="note" style="margin:6px 0">{{ p.reason or '申请已结束' }}</p>
+    {% if p.history %}
+    <form class="probe-form" method="post" action="{{ url_for('probe_report') }}">
+      <input type="hidden" name="id" value="{{ p.id }}">
+      <input type="hidden" name="token" value="{{ p.history[-1].token }}">
+      <input type="hidden" name="result" value="{{ p.history[-1].result }}">
+      <button type="submit" class="ghost">重放最后回报（结束后应被忽略）</button>
+    </form>
+    {% endif %}
+    {% endif %}
+
+    {% if p.tried_text %}
+    <div style="margin-top:8px">
+      <span class="note">本申请已探测（每地址至多一次）：</span>
+      {% for ip_text in p.tried_text %}<span class="chip mono">{{ ip_text }}</span>{% endfor %}
+    </div>
+    {% endif %}
+
+    {% if p.history %}
+    <details style="margin-top:8px">
+      <summary>探测回报经过（{{ p.history|length }} 条有效回报；迟到 / 重复 / 旧 token 不计入）</summary>
+      <table style="margin-top:6px">
+        <tr><th>轮次</th><th>地址</th><th>模拟回报</th><th>时刻</th><th>复核 / 去向</th></tr>
+        {% for h in p.history %}
+        <tr>
+          <td class="mono">{{ h.seq }}</td>
+          <td class="mono">{{ h.ip_text }}</td>
+          <td><span class="pill {{ h.result }}">{{ h.result_text }}</span></td>
+          <td class="mono">{{ h.at_text }}</td>
+          <td class="note">{{ h.detail or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </details>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<p class="empty">还没有探测申请。在上方输入终端名，点击“开始探测申请”：系统会自动选出第一个账册空闲地址作为待测地址。</p>
+{% endif %}

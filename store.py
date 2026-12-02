@@ -14,7 +14,22 @@
     - 区间外照常办理。
 * 区间内仍有未到期的租约或邀约时，网页列出这些占用地址并拒绝交接；
   全部释放或到期后（时钟推进到其到期之后）才显示可交接。
+
+探测后申请（probe-then-apply）：
+
+* 终端先发起“探测申请”，系统按当时账册（地址池 / 退池区间 / 租约邀约 /
+  预留）自动选出第一个候选地址作为“待测地址”，探测期间**不占租约**，
+  因此其他终端仍可对别的地址正常申请，网管也可同时预留该地址或登记退池。
+* 模拟回报有三种：``idle``（空闲）/ ``occupied``（占用）/ ``timeout``（超时）。
+  只有 ``idle`` 会在**回报处理时刻**重新核对地址池、退池区间、预留与占用；
+  仍可自动分配才发出邀约。``occupied`` / ``timeout`` / 复核不通过都改探
+  下一个候选；同一申请的 ``tried`` 集合保证每个地址最多探测一次。
+* 每一轮探测带独立 fencing token（``<会话>-probe-<轮次>``），会话行只保留
+  当前轮 token。换址会轮换 token，发邀约 / 失败 / 结束会清空 token 并进入
+  终态；此后任何携带旧 token 或重复 token 的回报（迟到、重放）都判为
+  stale：只记事件，不推进状态、不发邀约。
 """
+import json
 import re
 import sqlite3
 import threading
@@ -37,6 +52,31 @@ T_RENEW_OK = "renew_ok"
 T_RENEW_CAPPED = "renew_capped"
 T_OFFER_OK = "offer_ok"
 T_RELEASE_OK = "release_ok"
+
+# 探测后申请：会话状态
+PROBE_PROBING = "probing"    # 正在等待当前候选的回报
+PROBE_OFFERED = "offered"    # 空闲回报复核通过，邀约已发出
+PROBE_FAILED = "failed"     # 候选全部试完仍无地址
+PROBE_ENDED = "ended"       # 终端 / 网管主动结束申请
+PROBE_STATES = (PROBE_PROBING, PROBE_OFFERED, PROBE_FAILED, PROBE_ENDED)
+
+# 模拟探测回报
+PROBE_IDLE = "idle"
+PROBE_OCCUPIED = "occupied"
+PROBE_TIMEOUT = "timeout"
+PROBE_RESULTS = (PROBE_IDLE, PROBE_OCCUPIED, PROBE_TIMEOUT)
+
+PROBE_STATE_TEXT = {
+    PROBE_PROBING: "探测中",
+    PROBE_OFFERED: "已发邀约",
+    PROBE_FAILED: "无可用地址",
+    PROBE_ENDED: "已结束",
+}
+PROBE_RESULT_TEXT = {
+    PROBE_IDLE: "空闲",
+    PROBE_OCCUPIED: "占用",
+    PROBE_TIMEOUT: "超时",
+}
 
 DEFAULT_CONFIG = {
     "pool_start": str(DEFAULT_POOL_START),
@@ -73,6 +113,20 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL,
     ip INTEGER,
     detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS probe_sessions (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    state TEXT NOT NULL,              -- probing | offered | failed | ended
+    seq INTEGER NOT NULL DEFAULT 0,  -- 已进入的探测轮次，也是 token 序号
+    current_ip INTEGER,              -- 当前待测地址（probing 时非空）
+    current_token TEXT NOT NULL DEFAULT '',  -- 当前轮 fencing token；终态/发邀约后清空
+    tried TEXT NOT NULL DEFAULT '[]',        -- JSON 数组：本申请已探测过的 IP（每地址至多一次）
+    history TEXT NOT NULL DEFAULT '[]',       -- JSON 数组：每轮回报明细
+    offer_ip INTEGER,                -- 复核通过并发出邀约的地址
+    reason TEXT NOT NULL DEFAULT '',  -- 终态原因 / 失败说明
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 """
 
@@ -667,10 +721,326 @@ class Store:
             ip = row["ip"]
         return self.release(client, fmt_ipv4(ip))
 
+    # ------------------------------------------------------------------ 探测后申请
+    def _probe_row(self, row):
+        return {
+            "id": row["id"],
+            "client": row["client"],
+            "state": row["state"],
+            "seq": row["seq"],
+            "current_ip": row["current_ip"],
+            "current_token": row["current_token"],
+            "tried": json.loads(row["tried"] or "[]"),
+            "history": json.loads(row["history"] or "[]"),
+            "offer_ip": row["offer_ip"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _probe_view(self, row):
+        """对外视图：补充 IP 文本、回报中文、邀约租约的最新状态。"""
+        p = self._probe_row(row)
+        now = self.clock
+        p["state_text"] = PROBE_STATE_TEXT.get(p["state"], p["state"])
+        p["current_ip_text"] = fmt_ipv4(p["current_ip"]) if p["current_ip"] is not None else ""
+        p["offer_ip_text"] = fmt_ipv4(p["offer_ip"]) if p["offer_ip"] is not None else ""
+        p["tried_text"] = [fmt_ipv4(x) for x in p["tried"]]
+        for h in p["history"]:
+            h["ip_text"] = fmt_ipv4(h["ip"]) if h.get("ip") is not None else "—"
+            h["result_text"] = PROBE_RESULT_TEXT.get(h.get("result"), h.get("result", ""))
+            h["at_text"] = from_epoch(h["at"]) if h.get("at") is not None else ""
+        p["created_text"] = from_epoch(p["created_at"])
+        p["updated_text"] = from_epoch(p["updated_at"])
+        p["offer_status"] = ""
+        if p["offer_ip"] is not None:
+            lease = self._conn().execute(
+                "SELECT state, expires_at FROM leases WHERE ip=?",
+                (p["offer_ip"],)).fetchone()
+            if lease is None or lease["expires_at"] <= now:
+                p["offer_status"] = "expired"
+            elif lease["state"] == "active":
+                p["offer_status"] = "active"
+            else:
+                p["offer_status"] = "offered"
+        return p
+
+    def probe_sessions(self):
+        rows = self._conn().execute(
+            "SELECT * FROM probe_sessions ORDER BY rowid DESC").fetchall()
+        return [self._probe_view(r) for r in rows]
+
+    def probe_get(self, sid):
+        row = self._conn().execute(
+            "SELECT * FROM probe_sessions WHERE id=?", (sid,)).fetchone()
+        return self._probe_view(row) if row is not None else None
+
+    def _update_probe(self, conn, sid, **fields):
+        """按关键字更新 probe_sessions；tried/history 自动 JSON 序列化。"""
+        if not fields:
+            return
+        sets, vals = [], []
+        for key, value in fields.items():
+            if key in ("tried", "history"):
+                value = json.dumps(value)
+            sets.append("%s=?" % key)
+            vals.append(value)
+        vals.append(sid)
+        conn.execute("UPDATE probe_sessions SET %s WHERE id=?" % ", ".join(sets), vals)
+
+    def _probe_candidates(self, conn, now, tried):
+        """按**当前账册**顺序产出可自动探测的候选：
+
+        池内、不在退池区间、没有未过期租约/邀约、没有预留、且不在本申请
+        已探测集合中。探测本身不写租约，所以等待回报期间不阻塞任何人。
+        """
+        start, end = self.pool()
+        rr = self.retire_range()
+        tried_set = set(tried)
+        for ip in range(start, end + 1):
+            if ip in tried_set:
+                continue
+            if rr is not None and rr[0] <= ip <= rr[1]:
+                continue
+            if conn.execute(
+                    "SELECT 1 FROM leases WHERE ip=? AND expires_at>?",
+                    (ip, now)).fetchone():
+                continue
+            if conn.execute("SELECT 1 FROM reservations WHERE ip=?",
+                            (ip,)).fetchone():
+                continue
+            yield ip
+
+    def _probe_recheck(self, conn, ip, now):
+        """空闲回报到达时，按当时的池 / 退池区间 / 预留 / 占用复核。
+
+        全部通过返回 None；否则返回不可分配的中文原因。
+        """
+        start, end = self.pool()
+        if not (start <= ip <= end):
+            return "地址 %s 已不在当前地址池 %s–%s 内" % (
+                fmt_ipv4(ip), fmt_ipv4(start), fmt_ipv4(end))
+        rr = self.retire_range()
+        if rr is not None and rr[0] <= ip <= rr[1]:
+            return "地址 %s 已落入退池区间 %s–%s，区间内停止分配" % (
+                fmt_ipv4(ip), fmt_ipv4(rr[0]), fmt_ipv4(rr[1]))
+        lease = conn.execute("SELECT * FROM leases WHERE ip=?", (ip,)).fetchone()
+        if lease is not None and lease["expires_at"] > now:
+            if lease["state"] == "offered":
+                return "地址 %s 已有未过期邀约（属于 %s）" % (
+                    fmt_ipv4(ip), lease["client"])
+            return "地址 %s 已有有效租约（属于 %s，到期 %s）" % (
+                fmt_ipv4(ip), lease["client"], from_epoch(lease["expires_at"]))
+        res = conn.execute("SELECT * FROM reservations WHERE ip=?", (ip,)).fetchone()
+        if res is not None:
+            return "地址 %s 已被网管预留（预留设备 %s）" % (
+                fmt_ipv4(ip), res["client"])
+        return None
+
+    def _probe_exhaustion_reason(self, history, tried):
+        parts = ["%s 回报%s" % (fmt_ipv4(h["ip"]),
+                               PROBE_RESULT_TEXT.get(h["result"], h["result"]))
+                 for h in history]
+        return ("已按顺序探测 %s 共 %d 个地址（同一申请每个地址最多探测一次）；"
+                "回报经过：%s。池内其余地址在选候选时已被退池区间 / 租约邀约 / "
+                "预留排除。" % ("、".join(fmt_ipv4(x) for x in tried) or "无",
+                                len(tried), "；".join(parts) or "无回报"))
+
+    def _probe_advance(self, conn, sess, tried, history, now, reason_note):
+        """当前候选收尾（占用/超时/复核不过）后轮换到下一候选；试完则失败。"""
+        sid = sess["id"]
+        nxt = next(self._probe_candidates(conn, now, tried), None)
+        if nxt is None:
+            reason = ("候选已全部试完，仍拿不到可自动分配的地址。"
+                      + self._probe_exhaustion_reason(history, tried))
+            if history:
+                history[-1].setdefault("detail", "无更多可探候选，申请失败")
+            self._update_probe(conn, sid, state=PROBE_FAILED,
+                               current_ip=None, current_token="",
+                               tried=tried, history=history, reason=reason,
+                               updated_at=now)
+            self._event(conn, now, "probe-fail", None,
+                        "探测申请 %s（终端 %s）失败：%s" % (sid, sess["client"], reason))
+            return {"stale": False, "advanced": PROBE_FAILED, "notice": reason}
+        seq = sess["seq"] + 1
+        token = "%s-probe-%d" % (sid, seq)
+        if history:
+            history[-1].setdefault(
+                "detail", "改探下一候选 %s（第 %d 轮）" % (fmt_ipv4(nxt), seq))
+        self._update_probe(conn, sid, state=PROBE_PROBING, seq=seq,
+                           current_ip=nxt, current_token=token,
+                           tried=tried, history=history, reason="",
+                           updated_at=now)
+        self._event(conn, now, "probe-switch", nxt,
+                   "探测申请 %s：%s；改探下一候选 %s（第 %d 轮）"
+                   % (sid, reason_note, fmt_ipv4(nxt), seq))
+        return {"stale": False, "advanced": PROBE_PROBING,
+                "notice": "%s；已自动改探下一候选 %s。"
+                          % (reason_note, fmt_ipv4(nxt))}
+
+    def probe_start(self, client):
+        """发起“探测后申请”：自动选出第一个待测候选并进入等待回报状态。"""
+        client = (client or "").strip() or "探测终端"
+        with self.tx() as conn:
+            now = int(self.cfg("clock"))
+            sid = "P-%04d" % (conn.execute(
+                "SELECT COUNT(*) FROM probe_sessions").fetchone()[0] + 1)
+            tried, history = [], []
+            first = next(self._probe_candidates(conn, now, tried), None)
+            if first is None:
+                start, end = self.pool()
+                reason = ("开始探测时已没有可自动选出的待测地址：池 %s–%s 内的地址"
+                          "均被退池区间、未过期租约/邀约或预留排除。"
+                          % (fmt_ipv4(start), fmt_ipv4(end)))
+                conn.execute(
+                    "INSERT INTO probe_sessions(id,client,state,seq,current_ip,"
+                    "current_token,tried,history,offer_ip,reason,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, client, PROBE_FAILED, 0, None, "",
+                     json.dumps(tried), json.dumps(history), None, reason, now, now))
+                self._event(conn, now, "probe-start", None,
+                            "%s 发起探测申请 %s：%s" % (client, sid, reason))
+            else:
+                token = "%s-probe-1" % sid
+                conn.execute(
+                    "INSERT INTO probe_sessions(id,client,state,seq,current_ip,"
+                    "current_token,tried,history,offer_ip,reason,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, client, PROBE_PROBING, 1, first, token,
+                     json.dumps(tried), json.dumps(history), None, "", now, now))
+                self._event(conn, now, "probe-start", first,
+                            "%s 发起探测后申请 %s：自动选出待测地址 %s（第 1 轮，"
+                            "探测期间不占租约，等待模拟回报）"
+                            % (client, sid, fmt_ipv4(first)))
+        return self.probe_get(sid)
+
+    def probe_report(self, sid, token, result):
+        """提交一次模拟探测回报。
+
+        fencing：只有会话处于 probing 且 token 等于当前轮 token 才推进；
+        换址轮换 token、发邀约/失败/结束清空 token 后，旧 token 或重复
+        token 的回报一律记为 stale 并忽略。
+        """
+        result = (result or "").strip()
+        if result not in PROBE_RESULTS:
+            raise RuleError("未知的探测回报类型：%r（应为 idle / occupied / timeout）"
+                            % result)
+        token = (token or "").strip()
+        with self.tx() as conn:
+            now = int(self.cfg("clock"))
+            row = conn.execute(
+                "SELECT * FROM probe_sessions WHERE id=?", (sid,)).fetchone()
+            if row is None:
+                raise RuleError("探测申请 %s 不存在（演练可能已被重置）" % sid)
+            sess = self._probe_row(row)
+
+            if sess["state"] != PROBE_PROBING or not token \
+                    or token != sess["current_token"]:
+                old = next((h for h in sess["history"] if h.get("token") == token), None)
+                stale_ip = old["ip"] if old is not None else sess["current_ip"]
+                self._event(
+                    conn, now, "probe-stale", stale_ip,
+                    "忽略 %s（终端 %s）对旧探测地址 %s 的%s回报：携带 token=%s，"
+                    "当前 token=%s，会话状态=%s；判定为换址前旧探测或重复/迟到"
+                    "回报，不推进申请、不发邀约"
+                    % (sid, sess["client"],
+                       fmt_ipv4(stale_ip) if stale_ip is not None else "—",
+                       PROBE_RESULT_TEXT[result], token or "（空）",
+                       sess["current_token"] or "（无）",
+                       PROBE_STATE_TEXT[sess["state"]]))
+                out = {"stale": True, "advanced": None,
+                       "notice": "已忽略该回报：它属于换址前的旧探测，或是重复/迟到"
+                                 "回报；当前申请不会被推进，也不会多发邀约。"}
+            else:
+                ip = sess["current_ip"]
+                history = sess["history"] + [{
+                    "seq": sess["seq"], "ip": ip, "token": token,
+                    "result": result, "at": now,
+                }]
+                tried = list(sess["tried"])
+                if ip not in tried:
+                    tried.append(ip)
+
+                if result == PROBE_IDLE:
+                    blocked = self._probe_recheck(conn, ip, now)
+                    if blocked is None:
+                        expiry = now + min(int(self.cfg("lease_seconds")), OFFER_SECONDS)
+                        history[-1]["detail"] = (
+                            "按当时池 / 退池区间 / 预留 / 占用复核通过，已发邀约 %s"
+                            % fmt_ipv4(ip))
+                        conn.execute(
+                            "INSERT OR REPLACE INTO leases(ip, state, expires_at, "
+                            "lease_until, client, note) VALUES(?,?,?,?,?,?)",
+                            (ip, "offered", expiry, expiry, sess["client"],
+                             "探测后申请"))
+                        self._update_probe(
+                            conn, sid, state=PROBE_OFFERED, current_ip=ip,
+                            current_token="", tried=tried, history=history,
+                            offer_ip=ip,
+                            reason="探测回报空闲；已按回报时刻的地址池、退池区间、"
+                                   "预留和占用重新核对，仍可自动分配，邀约已发出"
+                                   "（%s 前确认）" % from_epoch(expiry),
+                            updated_at=now)
+                        self._event(conn, now, T_OFFER_OK, ip,
+                                    "探测申请 %s（%s）：%s 回报空闲且复核通过，"
+                                    "发出邀约" % (sid, sess["client"], fmt_ipv4(ip)))
+                        out = {"stale": False, "advanced": PROBE_OFFERED,
+                               "notice": "候选 %s 回报空闲；按当时的地址池、退池区间、"
+                                         "预留和占用重新核对仍可自动分配，已发出邀约，"
+                                         "请在 %s 前确认。"
+                                         % (fmt_ipv4(ip), from_epoch(expiry))}
+                    else:
+                        history[-1]["detail"] = "回报空闲，但复核未通过：" + blocked
+                        self._event(conn, now, "probe-recheck-block", ip,
+                                    "探测申请 %s：候选 %s 回报空闲，复核发现%s；"
+                                    "该地址不可分配，改探下一候选"
+                                    % (sid, fmt_ipv4(ip), blocked))
+                        out = self._probe_advance(
+                            conn, sess, tried, history, now,
+                            "%s 回报空闲，但复核时%s" % (fmt_ipv4(ip), blocked))
+                else:
+                    label = PROBE_RESULT_TEXT[result]
+                    self._event(conn, now, "probe-report-" + result, ip,
+                                "探测申请 %s（%s）：候选 %s 模拟回报%s"
+                                % (sid, sess["client"], fmt_ipv4(ip), label))
+                    out = self._probe_advance(
+                        conn, sess, tried, history, now,
+                        "%s 回报%s" % (fmt_ipv4(ip), label))
+        out["session"] = self.probe_get(sid)
+        return out
+
+    def probe_end(self, sid):
+        """结束探测申请；此后该会话的任何回报都被 fencing 忽略。"""
+        with self.tx() as conn:
+            now = int(self.cfg("clock"))
+            row = conn.execute(
+                "SELECT * FROM probe_sessions WHERE id=?", (sid,)).fetchone()
+            if row is None:
+                raise RuleError("探测申请 %s 不存在（演练可能已被重置）" % sid)
+            sess = self._probe_row(row)
+            if sess["state"] in (PROBE_ENDED, PROBE_FAILED):
+                notice = "探测申请 %s 已是终态（%s）。" % (
+                    sid, PROBE_STATE_TEXT[sess["state"]])
+            else:
+                self._update_probe(
+                    conn, sid, state=PROBE_ENDED, current_ip=None,
+                    current_token="", reason="终端主动结束申请；旧探测的迟到/重复"
+                                              "回报将被忽略", updated_at=now)
+                self._event(conn, now, "probe-end", sess["current_ip"],
+                            "%s 结束探测申请 %s（原待测 %s）；此后旧回报不再推进"
+                            "申请或发出邀约"
+                            % (sess["client"], sid,
+                               fmt_ipv4(sess["current_ip"])
+                               if sess["current_ip"] is not None else "—"))
+                notice = "探测申请 %s 已结束；此后携带旧 token 的迟到/重复回报都不会" \
+                         "推进申请或多发邀约。" % sid
+        return {"stale": False, "advanced": PROBE_ENDED, "notice": notice,
+                "session": self.probe_get(sid)}
+
     def reset(self):
         """清空演练数据，恢复默认配置与当前时钟。"""
         with self.tx() as conn:
-            for table in ("leases", "reservations", "events"):
+            for table in ("leases", "reservations", "events", "probe_sessions"):
                 conn.execute("DELETE FROM %s" % table)
             for key, value in DEFAULT_CONFIG.items():
                 self._set(conn, key, value)

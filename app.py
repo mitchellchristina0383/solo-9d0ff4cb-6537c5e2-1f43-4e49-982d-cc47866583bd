@@ -1,7 +1,8 @@
 """退池演练 Web 界面（Flask）。"""
 import os
 
-from flask import Flask, flash, redirect, render_template, request, url_for
+from flask import (Flask, flash, jsonify, redirect, render_template, request,
+                   url_for)
 
 import store as domain
 from store import RuleError
@@ -26,12 +27,31 @@ def page_context():
         handover_note=handover_note,
         blockers=blockers,
         events=STORE.events(),
+        probes=STORE.probe_sessions(),
     )
 
 
 @app.get("/")
 def index():
     return render_template("index.html", **page_context())
+
+
+def _probe_fragment():
+    """探测面板片段：JS 拿到 JSON 后就地替换，无 JS 时整页 PRG 也能用。"""
+    return render_template("_probe_list.html", probes=STORE.probe_sessions())
+
+
+def _probe_wants_json():
+    return (request.headers.get("X-Probe-Json") == "1"
+            or request.headers.get("X-Requested-With") == "fetch"
+            or request.form.get("format") == "json"
+            or request.args.get("format") == "json"
+            or request.accept_mimetypes.best == "application/json")
+
+
+def _probe_json(payload, status=200):
+    payload["html"] = _probe_fragment()
+    return jsonify(payload), status
 
 
 def _run(action, ok_msg=None):
@@ -140,5 +160,72 @@ def reset():
     return redirect(url_for("index"))
 
 
+# ---------------------------------------------------------------- 探测后申请
+@app.get("/probe/list")
+def probe_list_json():
+    """探测会话的 JSON 视图，供演示脚本 / 外部核对。"""
+    return jsonify({"probes": STORE.probe_sessions()})
+
+
+@app.post("/probe/start")
+def probe_start():
+    client = request.form.get("client", "")
+    if _probe_wants_json():
+        try:
+            session = STORE.probe_start(client)
+        except RuleError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        notice = ("探测申请 %s 已建立：自动选出待测地址 %s，等待模拟回报。"
+                  % (session["id"], session["current_ip_text"])) \
+            if session["state"] == domain.PROBE_PROBING else session["reason"]
+        return _probe_json({"ok": True, "session": session, "notice": notice})
+
+    def act():
+        session = STORE.probe_start(client)
+        return {"ok": session["state"] == domain.PROBE_PROBING,
+                "message": ("探测申请 %s：待测地址 %s"
+                            % (session["id"], session["current_ip_text"]))
+                           if session["state"] == domain.PROBE_PROBING
+                           else session["reason"]}
+    return _run(act)
+
+
+@app.post("/probe/report")
+def probe_report():
+    sid = request.form.get("id", "")
+    token = request.form.get("token", "")
+    result = request.form.get("result", "")
+    if _probe_wants_json():
+        try:
+            out = STORE.probe_report(sid, token, result)
+        except RuleError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        out["ok"] = True
+        return _probe_json(out)
+
+    def act():
+        out = STORE.probe_report(sid, token, result)
+        return {"ok": not out["stale"], "message": out["notice"]}
+    return _run(act)
+
+
+@app.post("/probe/end")
+def probe_end():
+    sid = request.form.get("id", "")
+    if _probe_wants_json():
+        try:
+            out = STORE.probe_end(sid)
+        except RuleError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        out["ok"] = True
+        return _probe_json(out)
+
+    def act():
+        out = STORE.probe_end(sid)
+        return {"ok": True, "message": out["notice"]}
+    return _run(act)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")),
+            debug=False, threaded=True)

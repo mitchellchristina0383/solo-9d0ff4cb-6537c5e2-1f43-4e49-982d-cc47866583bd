@@ -57,6 +57,33 @@ td.mono, .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
 .empty { color:var(--muted); font-style:italic; }
 hr { border:0; border-top:1px solid var(--line); margin:14px 0; }
 details summary { cursor:pointer; color:var(--muted); }
+/* 探测后申请面板 */
+.pill.probing { background:#1e3a8a; color:#bfdbfe; }
+.pill.failed { background:#450a0a; color:#fecaca; }
+.pill.ended { background:#334155; color:#cbd5e1; }
+.pill.idle { background:#14532d; color:#bbf7d0; }
+.pill.occupied { background:#450a0a; color:#fecaca; }
+.pill.timeout { background:#422006; color:#fde68a; }
+.probe-session { border:1px solid var(--line); border-radius:8px; padding:12px 14px;
+                 margin-bottom:12px; background:#0b1220; }
+.probe-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+.probe-id { font-weight:700; color:var(--blue); font-size:14px; }
+.probe-target { display:flex; flex-direction:column; gap:3px; margin:8px 0 10px;
+                padding:10px 12px; border:1px dashed #1d4ed8; border-radius:8px; background:#0b1220; }
+.probe-target-ok { border-color:#15803d; }
+.probe-target-label { font-size:12px; color:var(--muted); }
+.probe-ip { font-size:20px; font-weight:700; color:#7dd3fc; letter-spacing:.5px; }
+.probe-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.probe-form { display:inline; }
+.probe-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+.chip { display:inline-block; padding:1px 8px; margin:2px 4px 2px 0; border-radius:999px;
+        background:#1e293b; border:1px solid var(--line); font-size:12px; }
+.probe-notice { padding:9px 13px; border-radius:8px; margin:10px 0; white-space:pre-wrap; }
+.probe-notice:empty { display:none; }
+.probe-notice.ok { background:#052e16; border:1px solid #166534; color:#bbf7d0; }
+.probe-notice.warn { background:#422006; border:1px solid #a16207; color:#fde68a; }
+.probe-notice.error { background:#450a0a; border:1px solid #b91c1c; color:#fecaca; }
+.probe-start .row > div { flex:0 1 240px; }
 </style>
 </head>
 <body>
@@ -164,6 +191,8 @@ details summary { cursor:pointer; color:var(--muted); }
 
     <div class="card">
       <h2>3. 模拟终端</h2>
+      <p class="note">普通“申请（Offer）”直接按账册选地址；若要先模拟链路探测、发现“账上空闲但被静态设备占用”的地址，请用下方
+        <a href="#probe-panel" style="color:var(--blue)">5. 探测后申请（探测 → 回报 → 复核 → 邀约）</a>。</p>
       <form method="post" action="{{ url_for('device_apply') }}">
         <label>终端名</label>
         <input name="client" value="dev-a" placeholder="终端名">
@@ -268,6 +297,25 @@ details summary { cursor:pointer; color:var(--muted); }
     </div>
   </div>
 
+  <div class="card" id="probe-panel" style="margin-top:16px">
+    <h2>5. 探测后申请（Probe → 回报 → 复核 → Offer）</h2>
+    <p class="note">静态设备可能占着 DHCP 账上显示空闲的地址。这里先由系统按当前账册自动选出<b>待测地址</b>，
+      再由你模拟回报<b>空闲 / 占用 / 超时</b>。等待回报期间申请不持锁、不占租约：其他终端仍可完成对别的地址的申请，
+      网管也能在第 2 区预留待测地址或登记覆盖它的退池区间。空闲回报会在处理当时重新核对池 / 退池区间 / 预留 / 占用，
+      通过才发邀约；占用、超时或复核不可分配则自动改探下一候选，同一申请每个地址最多探测一次。
+      换址或结束后，旧探测的迟到 / 重复回报由 token  fencing 丢弃，不会推进申请或多发邀约。</p>
+    <form id="probe-start-form" class="probe-start" method="post" action="{{ url_for('probe_start') }}">
+      <label>探测终端名</label>
+      <div class="row">
+        <div><input name="client" value="probe-a" placeholder="probe-a"></div>
+        <button>开始探测申请（自动选出待测地址）</button>
+      </div>
+    </form>
+    <div id="probe-notice" class="probe-notice" role="status" aria-live="polite"></div>
+    <hr>
+    <div id="probe-list">{% include "_probe_list.html" %}</div>
+  </div>
+
   <div class="card" style="margin-top:16px">
     <h2>租约表</h2>
     {% if leases %}
@@ -314,10 +362,59 @@ details summary { cursor:pointer; color:var(--muted); }
         <li>退池登记即生效：区间内停止新预留、新申请和新确认（旧预留同样不可确认）。</li>
         <li>既有租约继续有效，续租最多延到交接时刻；区间外照常办理。</li>
         <li>区间内仍有占用的租约或邀约时列出地址并拒绝交接；全部释放或到期后才可交接。</li>
+        <li>探测后申请：自动选待测地址；空闲回报须在当时复核池 / 退池区间 / 预留 / 占用通过才发邀约；
+          占用 / 超时 / 不可分配即换候选，每地址最多探一次；旧 token 的迟到 / 重复回报一律忽略。</li>
         <li>所有写操作串行事务，确认 / 续租与退池交错时以先提交者的状态为准。</li>
       </ul>
     </div>
   </div>
 </div>
+<script>
+(function () {
+  var panel = document.getElementById('probe-panel');
+  var list = document.getElementById('probe-list');
+  var notice = document.getElementById('probe-notice');
+  if (!panel || !list) { return; }
+
+  function showNotice(msg, kind) {
+    notice.textContent = msg || '';
+    notice.className = 'probe-notice ' + (kind || 'ok');
+  }
+
+  // 事件委托：片段被整体替换后监听仍然有效。只拦截 /probe/* 表单；
+  // 面板内的“确认邀约”等表单走原生 PRG 整页提交。
+  panel.addEventListener('submit', async function (event) {
+    var form = event.target;
+    if (!(form instanceof HTMLFormElement)) { return; }
+    if (form.action.indexOf('/probe/') === -1) { return; }
+    event.preventDefault();
+
+    var data = new FormData(form);
+    if (event.submitter && event.submitter.name === 'result' && event.submitter.value) {
+      data.set('result', event.submitter.value);
+    }
+    var buttons = form.querySelectorAll('button');
+    buttons.forEach(function (b) { b.disabled = true; });
+    try {
+      var resp = await fetch(form.action, {
+        method: 'POST',
+        body: data,
+        headers: { 'X-Probe-Json': '1' }
+      });
+      var json = await resp.json();
+      if (!resp.ok || json.ok === false) {
+        showNotice(json.error || '操作失败（HTTP ' + resp.status + '）', 'error');
+      } else {
+        list.innerHTML = json.html || '';
+        showNotice(json.notice || '已更新', json.stale ? 'warn' : 'ok');
+      }
+    } catch (err) {
+      showNotice('请求失败：' + err, 'error');
+    } finally {
+      buttons.forEach(function (b) { b.disabled = false; });
+    }
+  });
+})();
+</script>
 </body>
 </html>
