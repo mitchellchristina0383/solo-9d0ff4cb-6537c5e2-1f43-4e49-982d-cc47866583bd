@@ -1,0 +1,15 @@
+services:
+  drill:
+    build: .
+    container_name: ipv4-retire-drill
+    ports:
+      - "8000:8000"
+    environment:
+      DRILL_DB: /data/drill.db
+      PORT: "8000"
+    volumes:
+      - drill-data:/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:

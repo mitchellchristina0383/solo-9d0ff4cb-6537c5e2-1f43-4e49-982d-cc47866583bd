@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPv4 退池演练</title>
+<style>
+:root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0;
+        --muted:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --blue:#38bdf8; }
+* { box-sizing: border-box; }
+body { margin:0; padding:24px; background:var(--bg); color:var(--txt);
+       font:14px/1.55 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+h1 { font-size:20px; margin:0 0 4px; }
+h2 { font-size:15px; margin:0 0 10px; color:var(--blue); }
+.sub { color:var(--muted); margin-bottom:18px; }
+.wrap { max-width:1280px; margin:0 auto; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+.rules { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; }
+.kv { color:var(--muted); } .kv b { color:var(--txt); font-weight:600; }
+.pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+.pill.none { background:#334155; color:#cbd5e1; }
+.pill.pending { background:#78350f; color:#fde68a; }
+.pill.effective { background:#14532d; color:#bbf7d0; }
+.pill.active { background:#14532d; color:#bbf7d0; }
+.pill.offered { background:#1e3a8a; color:#bfdbfe; }
+.pill.expired { background:#3f1d1d; color:#fca5a5; }
+.pill.retired { background:#4c1d95; color:#ddd6fe; }
+.pill.reservation { background:#713f12; color:#fde68a; }
+.pill.lease { background:#14532d; color:#bbf7d0; }
+.pill.offer { background:#1e3a8a; color:#bfdbfe; }
+form { margin:0; }
+label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+input { width:100%; padding:7px 9px; border-radius:6px; border:1px solid var(--line);
+        background:#0b1220; color:var(--txt); font:inherit; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
+.row > div { flex:1 1 110px; }
+button { padding:7px 13px; border-radius:6px; border:1px solid #0ea5e9;
+         background:#0284c7; color:#fff; font:inherit; cursor:pointer; }
+button.ghost { background:transparent; color:var(--txt); border-color:var(--line); }
+button.danger { background:#b91c1c; border-color:#ef4444; }
+button.good { background:#15803d; border-color:#22c55e; }
+button:disabled { opacity:.45; cursor:not-allowed; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+th { color:var(--muted); font-weight:600; }
+td.mono, .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+.flash { padding:10px 13px; border-radius:8px; margin-bottom:10px; white-space:pre-wrap; }
+.flash.ok { background:#052e16; border:1px solid #166534; color:#bbf7d0; }
+.flash.warn { background:#422006; border:1px solid #a16207; color:#fde68a; }
+.flash.error { background:#450a0a; border:1px solid #b91c1c; color:#fecaca; }
+.note { color:var(--muted); font-size:12.5px; }
+.banner { border-left:4px solid var(--blue); padding:10px 14px; background:#0b1220;
+          border-radius:6px; margin-bottom:14px; }
+.banner.blocked { border-color:var(--err); }
+.banner.ready { border-color:var(--ok); }
+.empty { color:var(--muted); font-style:italic; }
+hr { border:0; border-top:1px solid var(--line); margin:14px 0; }
+details summary { cursor:pointer; color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>IPv4 地址池退池演练</h1>
+  <p class="sub">一个地址池、一个退池区间；演练时钟由网页推进。所有写操作串行执行，确认 / 续租与退池并发时同样按下列规则判定。</p>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}
+      <div class="flash {{ cat }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="card" style="margin-bottom:16px">
+    <h2>当前状态</h2>
+    <div class="rules">
+      <div class="kv">地址池<br><b class="mono">{{ st.pool_start_text }} – {{ st.pool_end_text }}</b>（{{ st.pool_size }} 个）</div>
+      <div class="kv">默认租期<br><b>{{ st.lease_seconds }} 秒</b></div>
+      <div class="kv">演练时钟<br><b class="mono">{{ st.clock_text }}</b></div>
+      <div class="kv">退池区间<br>
+        <span class="pill {{ st.retire_state }}">
+          {% if st.retire_state == 'none' %}未设置{% elif st.handover_done %}已交接{% else %}已生效{% endif %}
+        </span>
+        {% if st.retire %}
+          <br><b class="mono">{{ st.retire.start_text }} – {{ st.retire.end_text }}</b><br>
+          交接时刻 <b class="mono">{{ st.retire.handover_text }}</b>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if st.retire %}
+      <hr>
+      <div class="banner {{ 'ready' if can_handover else ('blocked' if blockers else '') }}">
+        <b>交接检查：</b>{{ handover_note }}
+        {% if blockers %}
+          <ul style="margin:6px 0 0 18px;padding:0">
+          {% for b in blockers %}
+            <li><span class="mono">{{ b.ip_text }}</span>（{{ b.client }}，到期 {{ b.expires_text }}）</li>
+          {% endfor %}
+          </ul>
+        {% endif %}
+      </div>
+      <div class="row">
+        {% if not st.handover_done %}
+          <form method="post" action="{{ url_for('execute_handover') }}">
+            <button class="good" {% if not can_handover %}disabled{% endif %}>完成交接</button>
+          </form>
+          <span class="note">退池已生效：区间内不再预留 / 分配，旧预留不可确认；既有租约保持到各自到期时刻，续租最多延到交接时刻；区间外照常。</span>
+        {% else %}
+          <span class="note">已交接。区间内既无租约也无需再分配。</span>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. 地址池 / 演练时钟</h2>
+      <form method="post" action="{{ url_for('set_pool') }}">
+        <label>池起始地址</label>
+        <input name="pool_start" value="{{ st.pool_start_text }}" placeholder="192.0.2.1">
+        <div class="row">
+          <div><label>池大小</label><input name="pool_size" value="{{ st.pool_size }}"></div>
+          <div><label>租期（秒）</label><input name="lease_seconds" value="{{ st.lease_seconds }}"></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button class="ghost">保存地址池</button></div>
+        <p class="note">已有租约时不能修改地址池；可先重置演练。</p>
+      </form>
+      <hr>
+      <form method="post" action="{{ url_for('tick') }}">
+        <label>推进演练时钟（秒）</label>
+        <div class="row">
+          <div><input name="seconds" value="300" placeholder="300"></div>
+          <button>推进</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>2. 退池区间与交接时刻</h2>
+      {% if st.retire_state == 'none' %}
+      <form method="post" action="{{ url_for('plan_retire') }}">
+        <div class="row">
+          <div><label>区间起点</label><input name="retire_start" placeholder="192.0.2.100"></div>
+          <div><label>区间终点</label><input name="retire_end" placeholder="192.0.2.110"></div>
+        </div>
+        <label>交接时刻</label>
+        <input type="datetime-local" name="handover" step="1" value="{{ st.clock_text }}">
+        <div class="row" style="margin-top:10px"><button>登记退池（立即生效）</button></div>
+        <p class="note">若区间内存在到期时刻晚于交接时刻的租约，将列出这些地址并拒绝退池；租约与预留保持不变。</p>
+      </form>
+      {% else %}
+      <p class="note">退池区间 <b class="mono">{{ st.retire.start_text }} – {{ st.retire.end_text }}</b>，交接时刻 <b class="mono">{{ st.retire.handover_text }}</b>。区间内已停止分配；在完成交接前，已有租约可续至交接时刻。</p>
+      {% endif %}
+      <hr>
+      <form method="post" action="{{ url_for('reserve') }}">
+        <label>为静态设备预留区间内地址（退池生效前可用）</label>
+        <div class="row">
+          <div><input name="ip" placeholder="192.0.2.105"></div>
+          <div><input name="client" placeholder="设备名"></div>
+          <button class="ghost">预留</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>3. 模拟终端</h2>
+      <form method="post" action="{{ url_for('device_apply') }}">
+        <label>终端名</label>
+        <input name="client" value="dev-a" placeholder="终端名">
+        <label>指定地址（留空则自动选择池内空闲地址，自动选择会避开退池段）</label>
+        <input name="ip" placeholder="192.0.2.20">
+        <div class="row" style="margin-top:10px">
+          <button name="submit" value="apply">申请（Offer）</button>
+        </div>
+      </form>
+      <p class="note">同一终端名 + 地址再点下列按钮完成确认、续租、释放。</p>
+      <div class="row">
+        <form method="post" action="{{ url_for('device_confirm') }}">
+          <input type="hidden" name="client" value="dev-a">
+          <div><label>确认地址</label><input name="ip" placeholder="192.0.2.20"></div>
+          <button class="good">确认</button>
+        </form>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <form method="post" action="{{ url_for('device_renew') }}">
+          <div><input type="hidden" name="client" value="dev-a"></div>
+          <div><label>续租地址</label><input name="ip" placeholder="192.0.2.20"></div>
+          <button class="ghost">续租</button>
+        </form>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <form method="post" action="{{ url_for('device_release') }}">
+          <div><input type="hidden" name="client" value="dev-a"></div>
+          <div><label>释放地址</label><input name="ip" placeholder="192.0.2.20"></div>
+          <button class="danger">释放</button>
+        </form>
+      </div>
+      <details style="margin-top:10px">
+        <summary>按终端名自动确认 / 续租 / 释放（不填地址）</summary>
+        <div class="row" style="margin-top:8px">
+          <form method="post" action="{{ url_for('device_auto') }}">
+            <input type="hidden" name="kind" value="apply">
+            <div><label>终端名</label><input name="client" value="dev-b"></div>
+            <button>自动申请</button>
+          </form>
+          <form method="post" action="{{ url_for('device_auto') }}">
+            <input type="hidden" name="kind" value="renew">
+            <div><label>终端名</label><input name="client" value="dev-b"></div>
+            <button class="ghost">自动续租</button>
+          </form>
+          <form method="post" action="{{ url_for('device_auto') }}">
+            <input type="hidden" name="kind" value="release">
+            <div><label>终端名</label><input name="client" value="dev-b"></div>
+            <button class="danger">自动释放</button>
+          </form>
+        </div>
+      </details>
+    </div>
+
+    <div class="card">
+      <h2>4. 区间内占用（阻塞交接）</h2>
+      {% if not st.retire %}
+        <p class="empty">尚未设置退池计划。</p>
+      {% elif occupied %}
+        <table>
+          <tr><th>地址</th><th>类型</th><th>终端</th><th>到期</th></tr>
+          {% for o in occupied %}
+          <tr>
+            <td class="mono">{{ o.ip_text }}</td>
+            <td><span class="pill {{ o.type }}">{{ {'lease':'租约','offer':'邀约'}[o.type] }}</span></td>
+            <td>{{ o.client }}</td>
+            <td class="mono">{{ o.expires_text }}</td>
+          </tr>
+          {% endfor %}
+        </table>
+        <p class="note">全部释放或到期、并推进时钟后，才显示“可以交接”。</p>
+      {% else %}
+        <p class="empty">区间内当前无占用。</p>
+      {% endif %}
+      <hr>
+      <h2>区间内预留</h2>
+      {% if not st.retire %}
+        <p class="empty">尚未设置退池计划。</p>
+      {% elif reservations %}
+        <table>
+          <tr><th>地址</th><th>设备</th><th>登记时刻</th><th></th></tr>
+          {% for r in reservations %}
+          <tr>
+            <td class="mono">{{ r.ip_text }}</td>
+            <td>{{ r.client }}</td>
+            <td class="mono">{{ r.created_text }}</td>
+            <td>
+              {% if r.confirmable %}
+              <form method="post" action="{{ url_for('unreserve') }}">
+                <input type="hidden" name="ip" value="{{ r.ip_text }}">
+                <button class="ghost" style="padding:2px 8px">取消</button>
+              </form>
+              {% else %}
+              <span class="note">已失效</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </table>
+      {% else %}
+        <p class="empty">区间内没有预留。</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h2>租约表</h2>
+    {% if leases %}
+    <table>
+      <tr><th>地址</th><th>状态</th><th>终端</th><th>到期时刻</th><th>最近授予</th><th>备注</th></tr>
+      {% for l in leases %}
+      <tr>
+        <td class="mono">{{ l.ip_text }}{% if l.in_retire_range %} <span class="note">(区间内)</span>{% endif %}</td>
+        <td><span class="pill {{ l.state }}">{{ {'active':'有效','offered':'邀约','expired':'已到期','retired':'退池后持有'}[l.state] }}</span></td>
+        <td>{{ l.client }}</td>
+        <td class="mono">{{ l.expires_text }}</td>
+        <td class="mono">{{ l.lease_until_text }}</td>
+        <td>{{ l.note }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}
+      <p class="empty">还没有租约。用左侧“模拟终端”申请。</p>
+    {% endif %}
+  </div>
+
+  <div class="grid" style="margin-top:16px">
+    <div class="card">
+      <h2>事件记录</h2>
+      {% if events %}
+      <table>
+        <tr><th>时刻</th><th>地址</th><th>事件</th></tr>
+        {% for e in events %}
+        <tr><td class="mono">{{ e.at_text }}</td><td class="mono">{{ e.ip_text }}</td><td>{{ e.detail }}</td></tr>
+        {% endfor %}
+      </table>
+      {% else %}<p class="empty">暂无事件。</p>{% endif %}
+    </div>
+    <div class="card">
+      <h2>重置演练</h2>
+      <p class="note">清空租约、预留、事件，恢复默认地址池（192.0.2.1/254）并把演练时钟设为当前时间。</p>
+      <form method="post" action="{{ url_for('reset') }}">
+        <button class="danger">清空并重置</button>
+      </form>
+      <hr>
+      <h2>规则速查</h2>
+      <ul class="note" style="margin:0;padding-left:18px">
+        <li>登记退池时，若区间内存在晚于交接时刻才到期的租约，列出地址并拒绝；租约、预留不改动。</li>
+        <li>退池登记即生效：区间内停止新预留、新申请和新确认（旧预留同样不可确认）。</li>
+        <li>既有租约继续有效，续租最多延到交接时刻；区间外照常办理。</li>
+        <li>区间内仍有占用的租约或邀约时列出地址并拒绝交接；全部释放或到期后才可交接。</li>
+        <li>所有写操作串行事务，确认 / 续租与退池交错时以先提交者的状态为准。</li>
+      </ul>
+    </div>
+  </div>
+</div>
+</body>
+</html>
